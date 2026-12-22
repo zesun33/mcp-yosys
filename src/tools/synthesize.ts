@@ -28,6 +28,13 @@ export function defaultSky130Liberty(runner: ToolRunner): string | undefined {
   return runner.getPdkDir() ? `/pdk/${rel}` : undefined;
 }
 
+async function netlistStamp(filename: string): Promise<string | undefined> {
+  const st = await fs.lstat(filename, { bigint: true }).catch(() => undefined);
+  if (!st) return undefined;
+  if (!st.isFile()) throw new Error("Expected regular netlist file: " + filename);
+  return [st.dev, st.ino, st.size, st.ctimeNs, st.mtimeNs].join(":");
+}
+
 export async function runYosysSynthesize(
   runner: ToolRunner,
   options: SynthesizeOptions
@@ -114,6 +121,8 @@ export async function runYosysSynthesize(
     scriptParts.push(`write_verilog -noattr ${options.outputNetlist}`);
   }
 
+  const netPath = options.outputNetlist ? path.resolve(resolvedDir, options.outputNetlist) : undefined;
+  const before = netPath ? await netlistStamp(netPath) : undefined;
   const yosysScript = scriptParts.join("; ");
 
   const execRes = await runner.execute(
@@ -141,21 +150,29 @@ export async function runYosysSynthesize(
     }
   }
 
-  const isSuccess = execRes.exitCode === 0 && errors.length === 0;
+  if (!statResult?.modules[options.topModule]) errors.push("Missing Yosys stat JSON for the requested top module.");
+  if (execRes.exitCode !== 0 && !errors.length) errors.push("Yosys failed with exit code " + execRes.exitCode);
+  let isSuccess = execRes.exitCode === 0 && errors.length === 0;
 
   // OpenROAD 2.0 rejects `output/reg` port redeclarations (STA-0164),
   // silently unlinking the design. Strip them from emitted netlists.
-  if (isSuccess && options.outputNetlist) {
+  if (isSuccess && netPath) {
     try {
-      const netPath = path.join(resolvedDir, options.outputNetlist);
+      const after = await netlistStamp(netPath);
+      if (!after || after === before) throw new Error("Missing or stale netlist: " + netPath);
       const text = await fs.readFile(netPath, "utf-8");
+      const modules = [...text.matchAll(/^\s*module\s+\\?([^\s(]+)/gm)].map(m => m[1]);
+      if (!modules.includes(options.topModule) || !/^\s*endmodule\b/m.test(text)) {
+        throw new Error("Missing top module or incomplete netlist");
+      }
       const cleaned = stripPortRedeclarations(text, options.topModule);
       if (cleaned !== text) {
         await fs.writeFile(netPath, cleaned, "utf-8");
         warnings.push("Removed OpenROAD-incompatible port redeclarations from netlist.");
       }
-    } catch {
-      // Netlist post-processing is best-effort; synthesis already succeeded.
+    } catch (e) {
+      isSuccess = false;
+      errors.push("Netlist readback failed: " + String(e));
     }
   }
 
@@ -176,7 +193,7 @@ export async function runYosysSynthesize(
     ...(areaUm2 !== undefined ? { areaUm2 } : {}),
     warnings,
     errors,
-    netlistPath: options.outputNetlist ? path.join(resolvedDir, options.outputNetlist) : undefined,
+    netlistPath: isSuccess ? netPath : undefined,
     rawStdout: execRes.stdout,
     rawStderr: execRes.stderr,
   };

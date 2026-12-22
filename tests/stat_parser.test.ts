@@ -1,4 +1,9 @@
 import test from "node:test";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ToolRunner } from "../src/runner.js";
+import { runYosysSynthesize } from "../src/tools/synthesize.js";
 import assert from "node:assert/strict";
 import { parseYosysStatJson, extractYosysWarnings, parseChipArea, stripPortRedeclarations } from "../src/parsers/stat.js";
 
@@ -89,4 +94,21 @@ endmodule`;
   assert.ok(cleaned.includes("wire _00_;"), "internal nets must stay");
   assert.ok(cleaned.includes("wire [3:0] _02_;"), "internal nets must stay");
   assert.equal(stripPortRedeclarations(nl, "other_module"), nl);
+});
+
+test("a successful exit and plausible stats cannot reuse an unchanged netlist", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "yosys-stale-"));
+  try {
+    await writeFile(join(cwd, "out.v"), "module counter();\nendmodule\n");
+    const runner = new ToolRunner();
+    runner.execute = async () => ({stdout:sampleOutput, stderr:"", exitCode:0, timedOut:false});
+    const result = await runYosysSynthesize(runner, {
+      cwd, verilogSources: ["counter.v"], topModule: "counter", outputNetlist: "out.v",
+    });
+    assert.equal(result.success, false);
+    assert.equal(result.netlistPath, undefined);
+    assert.match(result.errors.join(" "), /stale netlist/);
+  } finally {
+    await rm(cwd, {recursive:true, force:true});
+  }
 });

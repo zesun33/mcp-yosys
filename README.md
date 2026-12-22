@@ -12,7 +12,7 @@ Inspect synthesis, hierarchy, and unintended latches before physical design thro
 
 **What to expect:** Tool availability, then synthesis statistics, hierarchy, and latch diagnostics.
 
-**Current scope:** Published MCP server. The npx command starts a stdio server that waits for a client; EDA execution also needs its documented host/container tools.
+**Current scope:** Synthesis, latch and loop checks, plus library-checked SPICE export with structured net identities.
 
 **Start here:** [Runtime requirements and configuration](README.md#execution-runtime).
 
@@ -131,11 +131,17 @@ The examples below illustrate tool requests and result fields. Timings, counts, 
 | Tool | Parameters | Engine | Description |
 | :--- | :--- | :--- | :--- |
 | `yosys_synthesize` | `verilog_sources: string[]`, `top_module: string`, `target?: "generic" \| "ice40" \| "xilinx" \| "intel" \| "sky130" \| "nangate45"`, `flatten?: boolean`, `output_netlist?: string`, `cwd?: string`, `timeout_ms?: number` | `yosys synth` | Synthesizes RTL design to generic gates, iCE40/Xilinx/Intel FPGAs, Nangate45 standard cells, or Sky130 (`sky130_fd_sc_hd`, with `areaUm2`), returning structured cell counts. `sky130` needs a host-side volare PDK (`MCP_YOSYS_PDK_ROOT`, tt_100C_1v80 corner) and errors honestly without one. |
-| `yosys_write_spice` | `netlist_file: string`, `top_module: string`, `liberty_file?: string`, `output_spice?: string`, `cwd?: string` | PDK models + netlist parser | Converts a synthesized gate-level netlist to a hierarchical SPICE schematic for Netgen LVS: `.include`s the PDK cell models, orders cell pins per the models, ties unconnected supply pins (`VPWR/VGND/VPB/VNB`) to global supplies. Needs the Sky130 PDK; errors honestly otherwise. |
+| `yosys_write_spice` | `netlist_file: string`, `top_module: string`, `liberty_file?: string`, `output_spice?: string`, `cwd?: string` | Yosys JSON + SKY130 SPICE models | Re-reads the supplied mapped Verilog, preserves escaped names and bus indices by bit ID, orders pins using PDK models, and checks the written instances. Returns `validated`, `nameMapFile`, `spiceFile` and `cellCount`. Missing supply pins use their model names. Unsupported ties and missing signal pins fail. |
 | `yosys_check_latch` | `verilog_sources: string[]`, `top_module: string`, `cwd?: string`, `timeout_ms?: number` | `yosys check` | Fast RTL elaboration pass to detect inferred transparent latches, combinational loops, and multiple drivers with source line numbers. |
 | `yosys_equiv` | `gold_sources: string[]`, `gate_netlist: string`, `top_module: string`, `cwd?: string`, `timeout_ms?: number` | `equiv_make -make_assert` + `sat -verify` | Proves combinational equivalence (EQUIVALENT / NOT_EQUIVALENT / INCONCLUSIVE; sequential and latch designs report INCONCLUSIVE, never a false pass). |
 | `yosys_hierarchy` | `verilog_sources: string[]`, `top_module: string`, `cwd?: string`, `timeout_ms?: number` | `yosys hierarchy` | Analyzes module instantiation tree and verifies that no submodules or blackboxes are missing. |
 | `yosys_toolchain_info` | *none* | Probe | Returns active container/host runtime and Yosys synthesis engine version. |
+
+### Checking mapped register files
+
+Set `MCP_YOSYS_PDK_ROOT` to the version directory containing `sky130A`. Run synthesis with `target: "sky130"`, then give the resulting Verilog to `yosys_write_spice` in the same workspace. Choose a fresh output path. The companion `.map.json` records original aliases, integer bit IDs, and generated node names. For example, `mem[16][0]` and `mem[8][0]` must remain distinct. The export checks cell connections against the models. Functional equivalence needs its own check.
+
+This schematic represents synthesis. After clock-tree insertion and hold repair, use OpenROAD's powered implementation reference for comparison with extracted layout.
 
 ---
 

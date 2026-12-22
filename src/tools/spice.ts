@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ToolRunner } from "../runner.js";
@@ -17,6 +18,8 @@ export interface WriteSpiceResult {
   success: boolean;
   topModule: string;
   spiceFile?: string;
+  nameMapFile?: string;
+  validated: boolean;
   cellCount: number;
   warnings: string[];
   errors: string[];
@@ -37,67 +40,81 @@ export interface ParsedModule {
   instances: ParsedInstance[];
 }
 
-function expandBus(name: string, range: string | undefined): string[] {
-  if (!range) return [name];
-  const m = range.match(/\[\s*(\d+)\s*:\s*(\d+)\s*\]/);
-  if (!m) return [name];
-  const hi = parseInt(m[1], 10);
-  const lo = parseInt(m[2], 10);
-  const out: string[] = [];
-  if (hi >= lo) {
-    for (let i = hi; i >= lo; i--) out.push(`${name}[${i}]`);
-  } else {
-    for (let i = hi; i <= lo; i++) out.push(`${name}[${i}]`);
-  }
-  return out;
+type Wire = { bits: Array<number | string>; offset?: number; upto?: number };
+type YosysJson = { modules: Record<string, {
+  ports: Record<string, Wire>;
+  netnames: Record<string, Wire>;
+  cells: Record<string, {type: string; connections: Record<string, Wire["bits"]>}>;
+}> };
+
+function bitName(name: string, wire: Wire, i: number): string {
+  const index = (wire.offset || 0) + (wire.upto ? wire.bits.length - i - 1 : i);
+  return wire.bits.length > 1 || wire.offset !== undefined ? name + "[" + index + "]" : name;
 }
 
-/** Parses a Yosys write_verilog-style module: port decls + cell instances. */
-export function parseVerilogNetlist(text: string, topModule: string): ParsedModule {
-  const modRe = new RegExp(`module\\s+${topModule}\\s*\\(([\\s\\S]*?)\\)\\s*;([\\s\\S]*?)endmodule`, "");
-  const modMatch = text.match(modRe);
-  if (!modMatch) {
-    throw new Error(`Top module '${topModule}' not found in netlist.`);
-  }
-  const body = modMatch[2];
+/** A Yosys connection is an integer bit ID, even for escaped register
+ * names. Aliases share an ID. Avoid reparsing write_verilog expressions. */
+export function parseYosysBits(design: YosysJson, topModule: string): ParsedModule & {
+  names: Array<{ id: number; spice: string; aliases: string[] }>;
+} {
+  const mod = design.modules[topModule];
+  if (!mod) throw new Error("Top module not found: " + topModule);
   const ports: string[] = [];
-  // Re-scan with ranges: match decl kind + optional range + names.
-  const fullDeclRe = /(input|output|inout)\s*(\[\s*\d+\s*:\s*\d+\s*\])?\s*([^;]+);/g;
-  let dm: RegExpExecArray | null;
-  while ((dm = fullDeclRe.exec(body)) !== null) {
-    const range = dm[2];
-    for (const raw of dm[3].split(",")) {
-      const name = raw.trim();
-      if (!name || name.startsWith(".")) continue;
-      ports.push(...expandBus(name, range));
-    }
-  }
+  const names = new Map<number,string>();
+  const aliases = new Map<number,string[]>();
+  const reserved = new Set([...SUPPLY_PINS].map(pin => pin.toLowerCase()));
   const instances: ParsedInstance[] = [];
-  const instRe = /(\S+)\s+(\S+)\s*\(([\s\S]*?)\)\s*;/g;
-  let im: RegExpExecArray | null;
-  while ((im = instRe.exec(body)) !== null) {
-    const cell = im[1];
-    const name = im[2].replace(/\\$/, "");
-    if (cell === "module" || !im[3].includes(".")) continue;
-    const connections = new Map<string, string>();
-    const connRe = /\.(\w+)\s*\(\s*([^,)]*?)\s*\)/g;
-    let cm: RegExpExecArray | null;
-    while ((cm = connRe.exec(im[3])) !== null) {
-      connections.set(cm[1], cm[2]);
+  for (const [base, wire] of Object.entries(mod.ports)) {
+    for (let i = wire.bits.length - 1; i >= 0; i--) {
+      const name = bitName(base, wire, i);
+      const bit = wire.bits[i];
+      if (typeof bit !== "number" || !Number.isSafeInteger(bit) || names.has(bit) || !/^[A-Za-z_][A-Za-z0-9_.\[\]]*$/.test(name) ||
+          reserved.has(name.toLowerCase())) {
+        throw new Error("Unsupported tied, aliased or ambiguous top port: " + name);
+      }
+      names.set(bit, name);
+      reserved.add(name.toLowerCase());
+      ports.push(name);
     }
-    if (connections.size === 0) continue;
-    instances.push({ cell, name, connections });
   }
-  return { ports, instances };
+  for (const [base, wire] of Object.entries(mod.netnames)) {
+    wire.bits.forEach((bit, i) => {
+      if (typeof bit !== "number") return;
+      if (!aliases.has(bit)) aliases.set(bit, []);
+      aliases.get(bit)!.push(bitName(base, wire, i));
+    });
+  }
+  for (const [instance, cell] of Object.entries(mod.cells)) {
+    const connections = new Map<string,string>();
+    for (const [pin, bits] of Object.entries(cell.connections)) {
+      const bit = bits[0];
+      if (bits.length !== 1 || typeof bit !== "number" || !Number.isSafeInteger(bit)) {
+        throw new Error("Expected one connected scalar bit (use tie cells) at " + instance + "." + pin);
+      }
+      if (!names.has(bit)) {
+        let name = "yosys_n" + bit;
+        while (reserved.has(name.toLowerCase())) name = "_" + name;
+        names.set(bit, name);
+        reserved.add(name.toLowerCase());
+      }
+      connections.set(pin, names.get(bit)!);
+    }
+    instances.push({cell:cell.type, name:"inst" + instances.length, connections});
+  }
+  return { ports, instances, names: Array.from(names, ([id, spice]) => ({ id, spice, aliases: aliases.get(id) ?? [] })) };
 }
 
 /** Parses `.subckt CELL ports...` (with `+` continuations) from a SPICE file. */
 export function parseSpiceSubcktPorts(text: string): Map<string, string[]> {
   const out = new Map<string, string[]>();
+  const seen = new Set<string>();
   const logical = text.replace(/\r?\n[ \t]*\+/g, " ");
-  const re = /^[ \t]*\.subckt\s+(\S+)\s+([^\n*]*)/gim;
+  const re = /^[ \t]*\.subckt[ \t]+(\S+)[ \t]*([^\n*]*)/gim;
   let m: RegExpExecArray | null;
   while ((m = re.exec(logical)) !== null) {
+    const key = m[1].toLowerCase();
+    if (seen.has(key)) throw new Error("Duplicate PDK subcircuit: " + m[1]);
+    seen.add(key);
     out.set(m[1], m[2].trim().split(/\s+/).filter(Boolean));
   }
   return out;
@@ -121,6 +138,10 @@ export function buildSchematicSpice(
     if (!order) {
       throw new Error(`Cell '${inst.cell}' (instance ${inst.name}) has no model in the PDK SPICE file.`);
     }
+    if (!order.length || new Set(order.map(pin => pin.toLowerCase())).size !== order.length ||
+        [...inst.connections.keys()].some(pin => !order.includes(pin))) {
+      throw new Error("Inconsistent cell port list for " + inst.cell);
+    }
     const nets: string[] = [];
     for (const port of order) {
       const net = inst.connections.get(port);
@@ -128,6 +149,7 @@ export function buildSchematicSpice(
         if (/^[01]'[bhd]/i.test(net) || /^(1'b[01]|1'h[0-9a-f])$/i.test(net)) {
           throw new Error(`Instance ${inst.name} ties port ${port} to constant '${net}'; tie cells are not supported.`);
         }
+        if (/\s/.test(net)) throw new Error("Invalid SPICE node: " + net);
         nets.push(net);
       } else if (SUPPLY_PINS.has(port.toUpperCase())) {
         nets.push(port.toUpperCase());
@@ -154,7 +176,7 @@ export async function runYosysWriteSpice(
   options: WriteSpiceOptions
 ): Promise<WriteSpiceResult> {
   const fail = (errors: string[]): WriteSpiceResult => ({
-    success: false, topModule: options.topModule, cellCount: 0, warnings: [], errors,
+    success: false, validated: false, topModule: options.topModule, cellCount: 0, warnings: [], errors,
   });
   if (!options.netlistFile) return fail(["No netlist file specified."]);
 
@@ -177,25 +199,58 @@ export async function runYosysWriteSpice(
     p.startsWith("/pdk/") && pdkDir ? path.join(pdkDir, p.slice("/pdk/".length)) : p;
   const includePath = runner.getRuntime() === "host" ? toHostPath(modelLib) : modelLib;
   // Parsing always reads through the host filesystem.
-  const hostModels = toHostPath(modelLib);
+  const hostModels = path.resolve(options.cwd || process.cwd(), toHostPath(modelLib));
 
   const base = path.resolve(options.cwd || process.cwd());
   const out = options.outputSpice || `${options.topModule}_schematic.spice`;
+  const jsonFile = ".yosys-" + randomUUID() + ".json";
+  const nameMapFile = out + ".map.json";
   try {
-    const netlist = await fs.readFile(path.join(base, options.netlistFile), "utf-8");
+    // Re-read the exact caller-supplied Verilog. A sibling JSON file could
+    // belong to a different design, or predate an intentional mutation.
+    if (!/^[a-zA-Z_][a-zA-Z0-9_$]*$/.test(options.topModule) || /["\n\r]/.test(options.netlistFile)) {
+      return fail(["Unsupported module name or netlist path."]);
+    }
+    for (const file of [out, nameMapFile]) {
+      if (await fs.lstat(path.resolve(base, file)).catch(() => undefined)) return fail(["Output already exists: " + file]);
+    }
+    const lib = await fs.stat(path.resolve(base, toHostPath(liberty))).catch(() => undefined);
+    if (!lib?.isFile() || !lib.size) return fail(["Cannot read Liberty file: " + liberty]);
+    const input = path.relative(base, path.resolve(base, options.netlistFile));
+    const result = await runner.execute("yosys", ["-q", "-p",
+      'read_verilog -sv "' + input + '"; write_json ' + jsonFile], {cwd:base, timeoutMs:60000});
+    if (result.timedOut || result.exitCode !== 0 || /implicit(?:ly)? declared|out of bounds/i.test(result.stderr)) {
+      return fail(["Yosys could not elaborate the supplied mapped netlist.", result.stderr.slice(-500)]);
+    }
     const models = await fs.readFile(hostModels, "utf-8").catch(() => "");
     if (!models) {
       return fail([`Could not read PDK SPICE models at '${hostModels}'; is MCP_YOSYS_PDK_ROOT set to the volare <sha> version dir?`]);
     }
-    const parsed = parseVerilogNetlist(netlist, options.topModule);
+    const parsed = parseYosysBits(JSON.parse(await fs.readFile(path.join(base, jsonFile), "utf8")), options.topModule);
     if (parsed.instances.length === 0) {
       return fail([`No cell instances found for top '${options.topModule}'; expected Yosys write_verilog output.`]);
     }
     const cellPorts = parseSpiceSubcktPorts(models);
     const { text, cellCount } = buildSchematicSpice(options.topModule, parsed, cellPorts, includePath);
-    await fs.writeFile(path.join(base, out), text, "utf-8");
-    return { success: true, topModule: options.topModule, spiceFile: out, cellCount, warnings: [], errors: [] };
+    await fs.writeFile(path.resolve(base, out), text, {flag:"wx"});
+    const readback = await fs.readFile(path.resolve(base, out), "utf8");
+    if (readback !== text) throw new Error("SPICE readback differs from generated schematic.");
+    const rows = readback.split(/\r?\n/).filter(row => row.startsWith("X"));
+    if (rows.length !== parsed.instances.length) throw new Error("SPICE cell count mismatch.");
+    rows.forEach((row, i) => {
+      const inst = parsed.instances[i];
+      const fields = row.split(/\s+/);
+      const pins = cellPorts.get(inst.cell)!;
+      if (fields.length !== pins.length + 2 || fields.at(-1) !== inst.cell || fields[0] !== "X" + inst.name ||
+          pins.some((pin,j) => fields[j+1] !== (inst.connections.get(pin) ?? pin))) {
+        throw new Error("SPICE pin count or connectivity mismatch at " + inst.name);
+      }
+    });
+    await fs.writeFile(path.resolve(base, nameMapFile), JSON.stringify(parsed.names, null, 2) + "\n", {flag:"wx"});
+    return { success: true, validated:true, topModule: options.topModule, spiceFile: out, nameMapFile, cellCount, warnings: [], errors: [] };
   } catch (e) {
     return fail([e instanceof Error ? e.message : String(e)]);
+  } finally {
+    await fs.rm(path.join(base, jsonFile), {force:true});
   }
 }

@@ -213,6 +213,8 @@ pdkIt("Integration (PDK): yosys_write_spice emits hierarchical LVS schematic", a
       cwd: fixturesDir,
     });
     assert.equal(res.success, true, `write_spice failed: ${res.errors.join("; ")}`);
+    assert.equal(res.validated, true);
+    assert.ok(res.nameMapFile);
     assert.ok(res.cellCount > 0, "expected cells");
     const text = await fs.readFile(path.join(fixturesDir, "counter_spice_tmp.spice"), "utf-8");
     assert.ok(text.includes(".include"), "expected PDK .include");
@@ -223,6 +225,7 @@ pdkIt("Integration (PDK): yosys_write_spice emits hierarchical LVS schematic", a
   } finally {
     await fs.rm(path.join(fixturesDir, "counter_spice_tmp.v"), { force: true });
     await fs.rm(path.join(fixturesDir, "counter_spice_tmp.spice"), { force: true });
+    await fs.rm(path.join(fixturesDir, "counter_spice_tmp.spice.map.json"), { force: true });
   }
 });
 
@@ -242,5 +245,39 @@ test("Integration: yosys_write_spice rejects without a visible PDK", async () =>
   } finally {
     if (savedYosys !== undefined) process.env.MCP_YOSYS_PDK_ROOT = savedYosys;
     if (savedShared !== undefined) process.env.PDK_ROOT = savedShared;
+  }
+});
+
+pdkIt("Integration (PDK): escaped register words and bit-selects remain distinct", async () => {
+  const cwd = await fs.mkdtemp(path.join(fixturesDir, "bits-"));
+  try {
+    const netlistFile = "mapped.v";
+    await fs.writeFile(path.join(cwd, netlistFile), [
+      "module bank(input [1:0] data, output [1:0] q);",
+      "wire [1:0] \\mem[16] , \\mem[8] ;",
+      "sky130_fd_sc_hd__inv_1 a(.A(data[0]), .Y(\\mem[16] [0]));",
+      "sky130_fd_sc_hd__inv_1 b(.A(data[1]), .Y(\\mem[8] [0]));",
+      "sky130_fd_sc_hd__inv_1 c(.A(\\mem[16] [0]), .Y(q[0]));",
+      "sky130_fd_sc_hd__inv_1 d(.A(\\mem[8] [0]), .Y(q[1]));",
+      "endmodule",
+    ].join("\n"));
+    const options = {netlistFile, topModule: "bank", cwd};
+    const result = await runYosysWriteSpice(new ToolRunner(), options);
+    assert.equal(result.validated, true, JSON.stringify(result));
+    assert.equal(result.cellCount, 4);
+    const names: Array<{aliases: string[]; spice: string}> = JSON.parse(
+      await fs.readFile(path.join(cwd, result.nameMapFile!), "utf8"));
+    const a = names.find(n => n.aliases.includes("mem[16][0]"))!.spice;
+    const b = names.find(n => n.aliases.includes("mem[8][0]"))!.spice;
+    assert.notEqual(a, b);
+    const rows = (await fs.readFile(path.join(cwd, result.spiceFile!), "utf8"))
+      .split("\n").filter(r => r[0] === "X").map(r => r.split(" "));
+    assert.deepEqual(rows.map(r => [r[1],r.at(-2)]),
+      [["data[0]",a],["data[1]",b],[a,"q[0]"],[b,"q[1]"]]);
+    const stale = await runYosysWriteSpice(new ToolRunner(), options);
+    assert.equal(stale.success, false);
+    assert.match(stale.errors.join(" "), /exists/);
+  } finally {
+    await fs.rm(cwd, {recursive: true, force: true});
   }
 });
