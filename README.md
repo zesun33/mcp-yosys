@@ -21,6 +21,8 @@ Inspect synthesis, hierarchy, and unintended latches before physical design thro
 [Choose another project](https://github.com/zesun33/personal-projects/blob/main/GETTING_STARTED.md).
 <!-- END GENERATED PROJECT GUIDE -->
 
+**Node.js 20+ is required for the locked dependencies.** Use Node.js 22 for development. With nvm, run `nvm install` in this checkout, then `npm ci --engine-strict` and `npm run build`.
+
 > Model Context Protocol (MCP) server for open-source RTL synthesis, cell statistics, and latch triage via [Yosys](https://yosyshq.net/yosys/).
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
